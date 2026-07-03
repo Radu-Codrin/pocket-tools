@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Databricks → SFTP Connectivity Decision Tree</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-50 min-h-screen flex items-center justify-center p-4">
+  <main id="app" class="w-full max-w-2xl"></main>
+
+  <script>
+    const tree = {
+      nodes: {
+        "start": {
+          id: "start",
+          question: "What type of operation are you doing with the SFTP server?",
+          branches: [
+            { label: "Ingesting / reading files FROM SFTP into Databricks", next: "lakeflow_connect" },
+            { label: "Writing / exporting files TO SFTP from Databricks", next: "compute_type" },
+          ],
+        },
+
+        "compute_type": {
+          id: "compute_type",
+          question: "What type of Databricks compute runs your workload?",
+          branches: [
+            { label: "Classic compute (all-purpose clusters, job clusters)", next: "vnet_injection" },
+            { label: "Serverless compute (SQL warehouses, serverless jobs, DLT)", next: "serverless_tenant" },
+          ],
+        },
+
+        "vnet_injection": {
+          id: "vnet_injection",
+          question: "Is your Databricks workspace deployed with VNet injection (your own VNet)?",
+          branches: [
+            { label: "Yes, VNet-injected", next: "classic_tenant" },
+            { label: "No, default managed VNet", next: "managed_vnet_public" },
+          ],
+        },
+
+        "classic_tenant": {
+          id: "classic_tenant",
+          question: "Is the SFTP server in the same Azure AD tenant as Databricks?",
+          branches: [
+            { label: "Same tenant", next: "vnet_peering" },
+            { label: "Different tenant", next: "classic_private_link" },
+          ],
+        },
+
+        "managed_vnet_public": {
+          id: "managed_vnet_public",
+          question: "Does the SFTP server have a public endpoint (public IP or resolvable DNS)?",
+          branches: [
+            { label: "Yes, publicly reachable", next: "public_internet" },
+            { label: "No, private IP only", next: "managed_vnet_no_public" },
+          ],
+        },
+
+        "managed_vnet_no_public": {
+          id: "managed_vnet_no_public",
+          question: "Can you migrate your Databricks workspace to VNet injection?",
+          branches: [
+            { label: "Yes, we can migrate", next: "classic_tenant" },
+            { label: "No, must stay on managed VNet", next: "vpn_expressroute" },
+          ],
+        },
+
+        "serverless_tenant": {
+          id: "serverless_tenant",
+          question: "Is the SFTP server in the same Azure AD tenant as Databricks?",
+          branches: [
+            { label: "Same tenant", next: "serverless_ncc" },
+            { label: "Different tenant", next: "serverless_private_link" },
+          ],
+        },
+
+        "lakeflow_connect": {
+          id: "lakeflow_connect",
+          type: "result",
+          diagram: "lakeflow",
+          title: "Lakeflow Connect SFTP Connector",
+          description: "Databricks' managed connector for incremental file ingestion from SFTP servers. Uses Unity Catalog connections with private key or password auth. Provides exactly-once guarantees and automatic schema inference.",
+          meta: {
+            cost: "Free (connector) + compute",
+            complexity: "Low",
+            bestFor: "Streaming file ingestion from SFTP into Delta tables",
+            downside: "Read-only \u2014 cannot write/export to SFTP",
+          },
+          details: [
+            "Requires Databricks Runtime 17.3+",
+            "Unity Catalog must be enabled",
+            "Auto Loader underneath \u2014 incremental, schema evolution",
+            "Supports JSON, CSV, Parquet, XML, Avro, ORC, TEXT, BINARYFILE",
+          ],
+        },
+
+        "vnet_peering": {
+          id: "vnet_peering",
+          type: "result",
+          diagram: "vnet-peering",
+          title: "VNet Peering",
+          description: "Peer the Databricks VNet (injected) with the SFTP VNet. Traffic flows over the Azure backbone using private IPs. Add an NSG rule on the SFTP subnet allowing inbound TCP 22 from the Databricks subnet.",
+          meta: {
+            cost: "$",
+            complexity: "Medium",
+            latency: "Low",
+            bestFor: "Same-tenant, VNet-injected Databricks + SFTP VNet",
+            downside: "Requires non-overlapping address spaces; VNet injection must be done at workspace creation",
+          },
+          details: [
+            "Bidirectional peering required",
+            "Works across subscriptions and regions (global peering)",
+            "No public internet exposure",
+            "No extra hourly cost for peering (only data transfer egress)",
+          ],
+        },
+
+        "classic_private_link": {
+          id: "classic_private_link",
+          type: "result",
+          diagram: "classic-pl",
+          title: "Private Link (Classic Compute)",
+          description: "Expose the SFTP VM behind a Standard Load Balancer with a Private Link Service. Create a Private Endpoint in the Databricks VNet using the PLS alias. Traffic stays on the Microsoft backbone.",
+          meta: {
+            cost: "$$",
+            complexity: "High",
+            latency: "Low",
+            bestFor: "Cross-tenant scenarios with VNet-injected Databricks",
+            downside: "Requires Standard LB + PLS setup; manual approval needed cross-tenant",
+          },
+          details: [
+            "Works across Azure AD tenants and subscriptions",
+            "PLS owner must approve each Private Endpoint connection",
+            "SFTP VM needs to be in the LB backend pool",
+            "Proxy protocol v2 if you need source IP preservation",
+          ],
+        },
+
+        "public_internet": {
+          id: "public_internet",
+          type: "result",
+          diagram: "public-internet",
+          title: "Public Internet + NSG Lockdown",
+          description: "Resolve the SFTP hostname from Databricks managed compute and connect directly over the internet. Lock down the SFTP NSG to allow only Databricks control plane NAT IPs and your corporate egress ranges.",
+          meta: {
+            cost: "$",
+            complexity: "Low",
+            latency: "Medium",
+            bestFor: "Simple setups, managed VNet, proof-of-concept",
+            downside: "SFTP exposed to internet; egress IPs from Databricks are dynamic",
+          },
+          details: [
+            "Simplest setup \u2014 no special networking required",
+            "Dynamic egress IPs from classic compute (use an egress NAT gateway for stability)",
+            "Monitor SSH logs for brute-force attempts",
+            "Consider Azure Firewall for FQDN-based egress control",
+          ],
+        },
+
+        "vpn_expressroute": {
+          id: "vpn_expressroute",
+          type: "result",
+          diagram: "vpn-er",
+          title: "VPN Gateway or ExpressRoute",
+          description: "Connect the SFTP network to Azure via site-to-site VPN or ExpressRoute. From Databricks (managed VNet), traffic egresses over the internet to the VPN gateway. For VNet-injected Databricks, traffic can route through the peered hub VNet with the VPN gateway.",
+          meta: {
+            cost: "$$$",
+            complexity: "High",
+            latency: "Low",
+            bestFor: "On-premises SFTP, managed VNet, no public endpoint",
+            downside: "High cost and operational overhead; still egresses over internet (VPN)",
+          },
+          details: [
+            "VPN: site-to-site IPsec, lower cost, internet-dependent latency",
+            "ExpressRoute: dedicated private circuit, higher cost, consistent latency",
+            "Combine with VNet injection + hub-spoke for optimal routing",
+            "Add a NAT gateway for stable egress IPs from Databricks",
+          ],
+        },
+
+        "serverless_ncc": {
+          id: "serverless_ncc",
+          type: "result",
+          diagram: "serverless-ncc",
+          title: "NCC + Private Endpoint (Serverless)",
+          description: "Create a Network Connectivity Configuration (NCC) in your Databricks account, attach it to your workspace, and add a Private Endpoint rule targeting the SFTP server's VNet. Serverless compute connects privately via Azure Private Link.",
+          meta: {
+            cost: "$$",
+            complexity: "Medium",
+            latency: "Low",
+            bestFor: "Serverless compute, same-tenant, private connectivity",
+            downside: "NCCs are account-level and limited to 50 workspaces per NCC",
+          },
+          details: [
+            "Up to 10 NCCs per region, 100 private endpoints per region",
+            "Up to 50 workspaces per NCC",
+            "No public internet traversal for data",
+            "Requires Premium plan",
+          ],
+        },
+
+        "serverless_private_link": {
+          id: "serverless_private_link",
+          type: "result",
+          diagram: "serverless-pl",
+          title: "Cross-Tenant Private Link (Serverless)",
+          description: "Create a Private Link Service on the SFTP side (Standard LB + PLS), then configure an NCC in Databricks with a Private Endpoint rule pointing to the PLS alias. The SFTP tenant must approve the connection.",
+          meta: {
+            cost: "$$",
+            complexity: "High",
+            latency: "Low",
+            bestFor: "Serverless compute, cross-tenant, private connectivity",
+            downside: "Combines NCC management + cross-tenant PLS approval complexity",
+          },
+          details: [
+            "Requires Standard Load Balancer and Private Link Service on SFTP side",
+            "NCC handles the private endpoint in the Databricks account",
+            "Manual cross-tenant approval required",
+            "Stable egress IPs from serverless can be configured via NCC",
+          ],
+        },
+      },
+      startNodeId: "start",
+    }
+
+    const COLORS = {
+      db: "#3b82f6",
+      sftp: "#22c55e",
+      azure: "#f59e0b",
+      net: "#6b7280",
+      ms: "#8b5cf6",
+    }
+
+    const SVG_W = 600
+    const SVG_H = 130
+
+    function diagramVNetPeering() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-blue" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="${COLORS.db}" />
+            </marker>
+          </defs>
+          <rect x="20" y="30" width="140" height="50" rx="8" stroke="${COLORS.db}" stroke-width="2" fill="white" />
+          <text x="90" y="48" text-anchor="middle" fill="${COLORS.db}" font-size="11" font-weight="600">Databricks</text>
+          <text x="90" y="64" text-anchor="middle" fill="${COLORS.db}" font-size="10">VNet (injected)</text>
+
+          <rect x="230" y="30" width="140" height="50" rx="8" stroke="${COLORS.azure}" stroke-width="2" stroke-dasharray="6,3" fill="white" />
+          <text x="300" y="48" text-anchor="middle" fill="${COLORS.azure}" font-size="11" font-weight="600">VNet Peering</text>
+          <text x="300" y="64" text-anchor="middle" fill="${COLORS.azure}" font-size="10">Azure backbone</text>
+
+          <rect x="440" y="30" width="140" height="50" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="510" y="48" text-anchor="middle" fill="${COLORS.sftp}" font-size="11" font-weight="600">SFTP Server</text>
+          <text x="510" y="64" text-anchor="middle" fill="${COLORS.sftp}" font-size="10">10.119.1.74:22</text>
+
+          <line x1="160" y1="55" x2="224" y2="55" stroke="${COLORS.db}" stroke-width="2" marker-end="url(#arrow-blue)" />
+          <line x1="370" y1="55" x2="434" y2="55" stroke="${COLORS.db}" stroke-width="2" marker-end="url(#arrow-blue)" />
+
+          <text x="195" y="88" text-anchor="middle" fill="${COLORS.net}" font-size="9">NSG: allow 22</text>
+        </svg>`
+    }
+
+    function diagramClassicPL() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-purple" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="${COLORS.ms}" />
+            </marker>
+          </defs>
+          <rect x="10" y="15" width="100" height="40" rx="8" stroke="${COLORS.db}" stroke-width="2" fill="white" />
+          <text x="60" y="31" text-anchor="middle" fill="${COLORS.db}" font-size="10" font-weight="600">Databricks</text>
+          <text x="60" y="44" text-anchor="middle" fill="${COLORS.db}" font-size="9">VNet</text>
+
+          <rect x="130" y="15" width="100" height="40" rx="8" stroke="${COLORS.ms}" stroke-width="2" fill="#faf5ff" />
+          <text x="180" y="31" text-anchor="middle" fill="${COLORS.ms}" font-size="10" font-weight="600">Private</text>
+          <text x="180" y="44" text-anchor="middle" fill="${COLORS.ms}" font-size="9" >Endpoint</text>
+
+          <rect x="250" y="15" width="100" height="40" rx="8" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="300" y="31" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">Private Link</text>
+          <text x="300" y="44" text-anchor="middle" fill="${COLORS.azure}" font-size="9">Service</text>
+
+          <rect x="370" y="15" width="80" height="40" rx="8" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="410" y="38" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">LB</text>
+
+          <rect x="470" y="15" width="120" height="40" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="530" y="31" text-anchor="middle" fill="${COLORS.sftp}" font-size="10" font-weight="600">SFTP VM</text>
+          <text x="530" y="44" text-anchor="middle" fill="${COLORS.sftp}" font-size="9">:22</text>
+
+          <line x1="110" y1="35" x2="124" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-purple)" />
+          <line x1="230" y1="35" x2="244" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-purple)" />
+          <line x1="350" y1="35" x2="364" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-purple)" />
+          <line x1="450" y1="35" x2="464" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-purple)" />
+
+          <text x="300" y="80" text-anchor="middle" fill="${COLORS.net}" font-size="9">Microsoft backbone \u2014 no public internet</text>
+
+          <rect x="130" y="90" width="340" height="12" rx="4" fill="#fef3c7" />
+          <text x="300" y="99" text-anchor="middle" fill="#92400e" font-size="9">Cross-tenant: PLS owner must approve each PE connection</text>
+        </svg>`
+    }
+
+    function diagramPublicInternet() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-orange" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="${COLORS.azure}" />
+            </marker>
+          </defs>
+          <rect x="30" y="30" width="140" height="50" rx="8" stroke="${COLORS.db}" stroke-width="2" fill="white" />
+          <text x="100" y="48" text-anchor="middle" fill="${COLORS.db}" font-size="11" font-weight="600">Databricks</text>
+          <text x="100" y="64" text-anchor="middle" fill="${COLORS.db}" font-size="10">Managed compute</text>
+
+          <rect x="230" y="30" width="140" height="50" rx="8" stroke="#ef4444" stroke-width="2" stroke-dasharray="6,3" fill="#fef2f2" />
+          <text x="300" y="48" text-anchor="middle" fill="#dc2626" font-size="11" font-weight="600">Public Internet</text>
+          <text x="300" y="64" text-anchor="middle" fill="#dc2626" font-size="10">TLS 1.2+ encrypted</text>
+
+          <rect x="430" y="30" width="140" height="50" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="500" y="48" text-anchor="middle" fill="${COLORS.sftp}" font-size="11" font-weight="600">SFTP Server</text>
+          <text x="500" y="64" text-anchor="middle" fill="${COLORS.sftp}" font-size="10">Public IP / DNS</text>
+
+          <line x1="170" y1="55" x2="224" y2="55" stroke="${COLORS.azure}" stroke-width="2" marker-end="url(#arrow-orange)" />
+          <line x1="370" y1="55" x2="424" y2="55" stroke="${COLORS.azure}" stroke-width="2" marker-end="url(#arrow-orange)" />
+
+          <text x="300" y="100" text-anchor="middle" fill="${COLORS.net}" font-size="9">NSG: allow only Databricks NAT IPs + corporate ranges on :22</text>
+        </svg>`
+    }
+
+    function diagramVPNER() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-gray" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="${COLORS.net}" />
+            </marker>
+          </defs>
+          <rect x="20" y="30" width="120" height="50" rx="8" stroke="${COLORS.db}" stroke-width="2" fill="white" />
+          <text x="80" y="48" text-anchor="middle" fill="${COLORS.db}" font-size="11" font-weight="600">Databricks</text>
+          <text x="80" y="64" text-anchor="middle" fill="${COLORS.db}" font-size="10">VNet / managed</text>
+
+          <rect x="170" y="15" width="120" height="80" rx="8" stroke="${COLORS.azure}" stroke-width="2" stroke-dasharray="6,3" fill="white" />
+          <text x="230" y="42" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">VPN Gateway</text>
+          <text x="230" y="56" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">or ER Circuit</text>
+          <text x="230" y="74" text-anchor="middle" fill="${COLORS.net}" font-size="9">IPsec / MPLS</text>
+
+          <rect x="340" y="30" width="120" height="50" rx="8" stroke="#6366f1" stroke-width="2" fill="white" />
+          <text x="400" y="48" text-anchor="middle" fill="#6366f1" font-size="11" font-weight="600">Corporate</text>
+          <text x="400" y="64" text-anchor="middle" fill="#6366f1" font-size="10">Network</text>
+
+          <rect x="490" y="30" width="90" height="50" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="535" y="48" text-anchor="middle" fill="${COLORS.sftp}" font-size="11" font-weight="600">SFTP</text>
+          <text x="535" y="64" text-anchor="middle" fill="${COLORS.sftp}" font-size="10">On-prem</text>
+
+          <line x1="140" y1="55" x2="164" y2="55" stroke="${COLORS.net}" stroke-width="2" marker-end="url(#arrow-gray)" />
+          <line x1="290" y1="55" x2="334" y2="55" stroke="${COLORS.net}" stroke-width="2" marker-end="url(#arrow-gray)" />
+          <line x1="460" y1="55" x2="484" y2="55" stroke="${COLORS.net}" stroke-width="2" marker-end="url(#arrow-gray)" />
+        </svg>`
+    }
+
+    function diagramServerlessNCC() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-teal" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="#0891b2" />
+            </marker>
+          </defs>
+          <rect x="10" y="15" width="110" height="40" rx="8" stroke="#0891b2" stroke-width="2" fill="#ecfeff" />
+          <text x="65" y="31" text-anchor="middle" fill="#0891b2" font-size="10" font-weight="600">Serverless</text>
+          <text x="65" y="44" text-anchor="middle" fill="#0891b2" font-size="9">Compute</text>
+
+          <rect x="140" y="15" width="90" height="40" rx="8" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="185" y="31" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">NCC</text>
+          <text x="185" y="44" text-anchor="middle" fill="${COLORS.azure}" font-size="9">Account-level</text>
+
+          <rect x="250" y="15" width="100" height="40" rx="8" stroke="${COLORS.ms}" stroke-width="2" fill="#faf5ff" />
+          <text x="300" y="31" text-anchor="middle" fill="${COLORS.ms}" font-size="10" font-weight="600">Private</text>
+          <text x="300" y="44" text-anchor="middle" fill="${COLORS.ms}" font-size="9">Endpoint</text>
+
+          <rect x="370" y="15" width="90" height="40" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="415" y="31" text-anchor="middle" fill="${COLORS.sftp}" font-size="10" font-weight="600">SFTP</text>
+          <text x="415" y="44" text-anchor="middle" fill="${COLORS.sftp}" font-size="9">VNet</text>
+
+          <rect x="480" y="15" width="110" height="40" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="535" y="31" text-anchor="middle" fill="${COLORS.sftp}" font-size="10" font-weight="600">SFTP VM</text>
+          <text x="535" y="44" text-anchor="middle" fill="${COLORS.sftp}" font-size="9">:22</text>
+
+          <line x1="120" y1="35" x2="134" y2="35" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-teal)" />
+          <line x1="230" y1="35" x2="244" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-teal)" />
+          <line x1="350" y1="35" x2="364" y2="35" stroke="${COLORS.ms}" stroke-width="2" marker-end="url(#arrow-teal)" />
+          <line x1="460" y1="35" x2="474" y2="35" stroke="${COLORS.sftp}" stroke-width="2" marker-end="url(#arrow-teal)" />
+
+          <text x="300" y="78" text-anchor="middle" fill="${COLORS.net}" font-size="9">Private connectivity via Azure Private Link (outbound)</text>
+
+          <text x="300" y="100" text-anchor="middle" fill="#92400e" font-size="9">Same tenant \u2014 endpoint auto-approved via NCC rule</text>
+        </svg>`
+    }
+
+    function diagramServerlessPL() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-pink" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="#d946ef" />
+            </marker>
+          </defs>
+          <rect x="5" y="10" width="85" height="34" rx="6" stroke="#0891b2" stroke-width="2" fill="#ecfeff" />
+          <text x="47" y="25" text-anchor="middle" fill="#0891b2" font-size="9" font-weight="600">Serverless</text>
+          <text x="47" y="36" text-anchor="middle" fill="#0891b2" font-size="8">Compute</text>
+
+          <rect x="100" y="10" width="75" height="34" rx="6" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="137" y="29" text-anchor="middle" fill="${COLORS.azure}" font-size="9" font-weight="600">NCC</text>
+
+          <rect x="185" y="10" width="75" height="34" rx="6" stroke="${COLORS.ms}" stroke-width="2" fill="#faf5ff" />
+          <text x="222" y="29" text-anchor="middle" fill="${COLORS.ms}" font-size="9" font-weight="600">Private</text>
+
+          <rect x="270" y="10" width="85" height="34" rx="6" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="312" y="22" text-anchor="middle" fill="${COLORS.azure}" font-size="9" font-weight="600">Private Link</text>
+          <text x="312" y="33" text-anchor="middle" fill="${COLORS.azure}" font-size="8">Service</text>
+
+          <rect x="365" y="10" width="60" height="34" rx="6" stroke="${COLORS.azure}" stroke-width="2" fill="white" />
+          <text x="395" y="29" text-anchor="middle" fill="${COLORS.azure}" font-size="10" font-weight="600">LB</text>
+
+          <rect x="435" y="10" width="75" height="34" rx="6" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="472" y="22" text-anchor="middle" fill="${COLORS.sftp}" font-size="9" font-weight="600">SFTP VM</text>
+          <text x="472" y="36" text-anchor="middle" fill="${COLORS.sftp}" font-size="8">Tenant B</text>
+
+          <rect x="520" y="10" width="70" height="34" rx="6" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="555" y="29" text-anchor="middle" fill="${COLORS.sftp}" font-size="8">:22</text>
+
+          <line x1="90" y1="27" x2="94" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+          <line x1="175" y1="27" x2="179" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+          <line x1="260" y1="27" x2="264" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+          <line x1="355" y1="27" x2="359" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+          <line x1="425" y1="27" x2="429" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+          <line x1="510" y1="27" x2="514" y2="27" stroke="#d946ef" stroke-width="1.5" marker-end="url(#arrow-pink)" />
+
+          <rect x="100" y="52" width="235" height="14" rx="4" fill="#fef3c7" />
+          <text x="217" y="62" text-anchor="middle" fill="#92400e" font-size="8">Tenant A (Databricks account)</text>
+
+          <rect x="270" y="74" width="325" height="14" rx="4" fill="#fef3c7" />
+          <text x="432" y="84" text-anchor="middle" fill="#92400e" font-size="8">Tenant B (SFTP account) \u2014 must approve connection</text>
+
+          <text x="300" y="105" text-anchor="middle" fill="${COLORS.net}" font-size="9">Cross-tenant: PLS alias used for PE creation; manual approval</text>
+        </svg>`
+    }
+
+    function diagramLakeflow() {
+      return `
+        <svg viewBox="0 0 ${SVG_W} ${SVG_H}" class="w-full" fill="none">
+          <defs>
+            <marker id="arrow-green" markerWidth="10" markerHeight="7" refX="10" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="${COLORS.sftp}" />
+            </marker>
+          </defs>
+          <rect x="30" y="30" width="130" height="50" rx="8" stroke="${COLORS.sftp}" stroke-width="2" fill="white" />
+          <text x="95" y="48" text-anchor="middle" fill="${COLORS.sftp}" font-size="11" font-weight="600">SFTP Server</text>
+          <text x="95" y="64" text-anchor="middle" fill="${COLORS.sftp}" font-size="10">Remote host</text>
+
+          <rect x="210" y="20" width="180" height="70" rx="8" stroke="${COLORS.db}" stroke-width="2" fill="#eff6ff" />
+          <text x="300" y="40" text-anchor="middle" fill="${COLORS.db}" font-size="11" font-weight="600">Lakeflow Connect</text>
+          <text x="300" y="55" text-anchor="middle" fill="${COLORS.db}" font-size="9">Auto Loader + UC Connection</text>
+          <text x="300" y="70" text-anchor="middle" fill="${COLORS.db}" font-size="9">Incremental, exactly-once</text>
+
+          <rect x="440" y="30" width="130" height="50" rx="8" stroke="#a855f7" stroke-width="2" fill="white" />
+          <text x="505" y="48" text-anchor="middle" fill="#a855f7" font-size="11" font-weight="600">Unity Catalog</text>
+          <text x="505" y="64" text-anchor="middle" fill="#a855f7" font-size="10">Delta tables</text>
+
+          <line x1="160" y1="55" x2="204" y2="55" stroke="${COLORS.sftp}" stroke-width="2" marker-end="url(#arrow-green)" />
+          <line x1="390" y1="55" x2="434" y2="55" stroke="#a855f7" stroke-width="2" marker-end="url(#arrow-green)" />
+
+          <text x="300" y="108" text-anchor="middle" fill="${COLORS.net}" font-size="9">No custom code \u2014 native Databricks connector, read-only</text>
+        </svg>`
+    }
+
+    function renderDiagram(type) {
+      const map = {
+        "vnet-peering": diagramVNetPeering,
+        "classic-pl": diagramClassicPL,
+        "public-internet": diagramPublicInternet,
+        "vpn-er": diagramVPNER,
+        "serverless-ncc": diagramServerlessNCC,
+        "serverless-pl": diagramServerlessPL,
+        "lakeflow": diagramLakeflow,
+      }
+      const fn = map[type]
+      return fn ? fn() : ""
+    }
+
+    const app = document.getElementById("app")
+    let history = [tree.startNodeId]
+
+    function getNode(id) {
+      return tree.nodes[id]
+    }
+
+    function getCurrentNode() {
+      return getNode(history[history.length - 1])
+    }
+
+    function navigateTo(nodeId) {
+      history.push(nodeId)
+      render()
+    }
+
+    function goBack() {
+      if (history.length > 1) {
+        history.pop()
+        render()
+      }
+    }
+
+    function reset() {
+      history = [tree.startNodeId]
+      render()
+    }
+
+    function render() {
+      const node = getCurrentNode()
+
+      const path = history
+        .map((id) => tree.nodes[id]?.question || tree.nodes[id]?.title || id)
+        .join(" \u2192 ")
+
+      app.innerHTML = `
+        <div class="bg-white rounded-2xl shadow-lg border border-gray-200 overflow-hidden">
+          <div class="p-6">
+            ${history.length > 1
+              ? `<button onclick="goBack()" class="text-sm text-gray-500 hover:text-gray-700 mb-4 flex items-center gap-1">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+                  </svg>
+                  Back
+                </button>`
+              : ""
+            }
+
+            <div class="text-xs text-gray-400 mb-4 truncate" title="${path}">
+              ${path}
+            </div>
+
+            ${node.type === "result" ? renderResult(node) : renderQuestion(node)}
+          </div>
+        </div>
+      `
+    }
+
+    function renderQuestion(node) {
+      return `
+        <div class="space-y-6">
+          <h2 class="text-xl font-semibold text-gray-900">
+            ${node.question}
+          </h2>
+          <div class="flex flex-col gap-3">
+            ${node.branches
+              .map(
+                (b) => `
+                  <button
+                    onclick="navigateTo('${b.next}')"
+                    class="w-full text-left px-5 py-4 rounded-xl border-2 border-gray-200
+                           hover:border-blue-500 hover:bg-blue-50
+                           transition-all duration-150 font-medium text-gray-700 hover:text-blue-700"
+                  >
+                    ${b.label}
+                  </button>
+                `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+    }
+
+    function renderResult(node) {
+      const m = node.meta || {}
+      const diagramSvg = node.diagram ? renderDiagram(node.diagram) : ""
+      return `
+        <div class="space-y-5">
+          <div class="flex items-center gap-3">
+            <span class="flex-shrink-0 w-10 h-10 rounded-full bg-green-100 flex items-center justify-center">
+              <svg class="w-5 h-5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+              </svg>
+            </span>
+            <h2 class="text-xl font-semibold text-gray-900">${node.title}</h2>
+          </div>
+
+          ${diagramSvg}
+
+          <p class="text-gray-600 leading-relaxed">${node.description}</p>
+
+          <div class="grid grid-cols-2 gap-3 bg-gray-50 rounded-xl p-4 text-sm">
+            ${m.cost ? `<div><span class="text-gray-500">Cost:</span> <span class="font-medium">${m.cost}</span></div>` : ""}
+            ${m.complexity ? `<div><span class="text-gray-500">Complexity:</span> <span class="font-medium">${m.complexity}</span></div>` : ""}
+            ${m.latency ? `<div><span class="text-gray-500">Latency:</span> <span class="font-medium">${m.latency}</span></div>` : ""}
+            ${m.bestFor ? `<div class="col-span-2"><span class="text-gray-500">Best for:</span> <span class="font-medium">${m.bestFor}</span></div>` : ""}
+            ${m.downside ? `<div class="col-span-2"><span class="text-gray-500">Main downside:</span> <span class="font-medium text-amber-700">${m.downside}</span></div>` : ""}
+          </div>
+
+          ${node.details
+            ? `
+              <div>
+                <h3 class="text-sm font-semibold text-gray-700 mb-2">Key details</h3>
+                <ul class="space-y-2">
+                  ${node.details
+                    .map(
+                      (d) => `
+                      <li class="flex items-start gap-2 text-sm text-gray-600">
+                        <span class="mt-1.5 w-1.5 h-1.5 rounded-full bg-blue-400 flex-shrink-0"></span>
+                        ${d}
+                      </li>`
+                    )
+                    .join("")}
+                </ul>
+              </div>
+            `
+            : ""
+          }
+
+          <button
+            onclick="reset()"
+            class="mt-2 px-5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200
+                   transition-colors text-sm font-medium text-gray-700"
+          >
+            Start over
+          </button>
+        </div>
+      `
+    }
+
+    render()
+  </script>
+</body>
+</html>
